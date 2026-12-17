@@ -302,6 +302,20 @@ struct DofPyramid {
     height: u32,
 }
 
+struct DeviceModelCache {
+    key: crate::frame_geometry::DeviceModelCacheKey,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    w: u32,
+    h: u32,
+}
+
+struct CursorModelCache {
+    spec: crate::frame_geometry::CursorModelCacheSpec,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 pub struct Compositor {
     gpu: Gpu,
     render_w: u32,
@@ -400,6 +414,9 @@ pub struct Compositor {
     /// Le dernier fond fixe compose. Un fond qui ne bouge pas est le meme a chaque frame : on le
     /// recopie au lieu de le redessiner (passe 1 de `compose_frame`).
     bg_cache: RefCell<Option<BgCache>>,
+    device_shadow_cache: RefCell<Option<DeviceModelCache>>,
+    device_frame_cache: RefCell<Option<DeviceModelCache>>,
+    cursor_model_cache: RefCell<Option<CursorModelCache>>,
     /// Champs de distance des sprites de curseur (mode 15), R16F, par chemin, avec leur forme.
     /// Pas d'eviction : seuls les sprites du theme en cours y passent (~2,6 Mo pour les seize).
     sdf_cache: RefCell<std::collections::HashMap<String, (wgpu::Texture, SpriteShape)>>,
@@ -849,6 +866,9 @@ impl Compositor {
             img_tick: std::cell::Cell::new(0),
             img_frame_start: std::cell::Cell::new(0),
             bg_cache: RefCell::new(None),
+            device_shadow_cache: RefCell::new(None),
+            device_frame_cache: RefCell::new(None),
+            cursor_model_cache: RefCell::new(None),
             ann_copy,
             ann_copy_view,
             ann_copy_mips,
@@ -918,6 +938,9 @@ impl Compositor {
             ann_copy_view,
             ann_copy_mips,
             bg_cache: RefCell::new(None),
+            device_shadow_cache: RefCell::new(None),
+            device_frame_cache: RefCell::new(None),
+            cursor_model_cache: RefCell::new(None),
             text_layer: RefCell::new(None),
             ..self
         })
@@ -1838,6 +1861,55 @@ impl Compositor {
         }
     }
 
+    fn make_cache_tex(&self, w: u32, h: u32, label: &str) -> (wgpu::Texture, wgpu::TextureView) {
+        let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    fn ensure_device_model_bind(
+        &self,
+        slot: &RefCell<Option<DeviceModelCache>>,
+        cb: &LayerCB,
+        dummy: &wgpu::TextureView,
+        prerenders: &mut Vec<(wgpu::TextureView, LayerBind)>,
+    ) -> LayerBind {
+        let Some((key, render_cb, bw, bh)) = crate::frame_geometry::device_model_cache_spec(cb)
+        else {
+            return self.make_bind(cb, None, dummy);
+        };
+        if let Some(c) = slot.borrow().as_ref() {
+            if c.key == key && c.w == bw && c.h == bh {
+                return self.make_bind(
+                    &LayerCB::cached_premul_blit(cb.dst, [0.0, 0.0, 1.0, 1.0], cb.color[3]),
+                    Some((&c.view, dummy, dummy)),
+                    dummy,
+                );
+            }
+        }
+        let old = slot.borrow_mut().take();
+        let (tex, view) = match old {
+            Some(c) if c.w == bw && c.h == bh => (c.tex, c.view),
+            _ => self.make_cache_tex(bw, bh, "device-model-cache"),
+        };
+        prerenders.push((view.clone(), self.make_bind(&render_cb, None, dummy)));
+        *slot.borrow_mut() = Some(DeviceModelCache { key, tex, view: view.clone(), w: bw, h: bh });
+        self.make_bind(
+            &LayerCB::cached_premul_blit(cb.dst, [0.0, 0.0, 1.0, 1.0], cb.color[3]),
+            Some((&view, dummy, dummy)),
+            dummy,
+        )
+    }
+
     /// Charge un PNG/JPEG (chemin fichier ou data URI) en texture RGBA8. Port
     /// wgpu du `load_image_texture` macOS, memes chemins (`decode_data_uri`
     /// partage, crate `image`). Sert aux sprites de curseur (mode 7).
@@ -2105,7 +2177,7 @@ impl Compositor {
                         // Meme contrat que le fond d'ecran : un chemin casse est
                         // logge puis remplace par du noir. Un repli silencieux
                         // redonnerait le bug qu'on corrige.
-                        eprintln!("[fond webcam] \"{path}\" : {e:#}");
+                        eprintln!("[webcam background] \"{path}\": {e:#}");
                         flat(solid(BLACK))
                     }
                 }
@@ -2196,7 +2268,7 @@ impl Compositor {
             }
         }
         let slot = self.seg_capture.borrow();
-        let cap = slot.as_ref().expect("cree juste au-dessus");
+        let cap = slot.as_ref().expect("created just above");
 
         // Plein cadre de la cible, sans coins ni motion blur : le modele veut
         // l'image, pas la mise en forme. `fx` reste a zero — la branche de masque
@@ -2335,7 +2407,7 @@ impl Compositor {
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             *slot = Some(WebcamMask { tex, view, width, height });
         }
-        let mask = slot.as_ref().expect("alloue juste au-dessus");
+        let mask = slot.as_ref().expect("allocated just above");
         self.gpu.context.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &mask.tex,
@@ -2395,7 +2467,7 @@ impl Compositor {
         if self.seg_worker.borrow().is_none() && self.seg_sync.borrow().is_none() {
             let Some(path) = model_path else { return Ok(()) };
             if let Err(e) = self.enable_segmentation(std::path::Path::new(&path)) {
-                eprintln!("[segmentation] desactivee : {e}");
+                eprintln!("[segmentation] disabled: {e}");
                 // Une scene qui reste identique retenterait a chaque frame ; on
                 // leve le verrou plutot que de journaliser 60 fois par seconde.
                 *self.seg_failed.borrow_mut() = true;
@@ -2461,7 +2533,7 @@ impl Compositor {
                             crate::segmentation::MODEL_HEIGHT,
                         )?;
                     }
-                    Err(e) => eprintln!("[segmentation] frame ignoree : {e}"),
+                    Err(e) => eprintln!("[segmentation] frame skipped: {e}"),
                 }
             }
         } else if let Some(w) = self.seg_worker.borrow().as_ref() {
@@ -2780,22 +2852,29 @@ impl Compositor {
         // quand l'ecran est droit, quadrilatere projete (mode 12) quand il penche. Avec un
         // cadre de fenetre, c'est le CADRE qui la porte (`shadow_caster`), sinon la barre de
         // titre flotterait au-dessus de l'ombre.
+        let mut cache_prerenders: Vec<(wgpu::TextureView, LayerBind)> = Vec::new();
         let screen_shadow = cfg.shadow.then(|| {
             let spread = crate::frame_geometry::SCREEN_SHADOW_SPREAD_FRAC * g.screen_unit_px;
             let offset = g.screen_shadow_offset();
             let opacity = 0.45 * lp.shadow_scale;
             // Un appareil porte l'ombre de sa silhouette 3D (mode 17), pas celle d'un quad.
-            let cb = match g.device_shadow_cb([rw, rh], spread, offset, opacity) {
-                Some(cb) => cb,
-                None => match g.shadow_caster([rw, rh]) {
+            if let Some(cb) = g.device_shadow_cb([rw, rh], spread, offset, opacity) {
+                self.ensure_device_model_bind(
+                    &self.device_shadow_cache,
+                    &cb,
+                    &dummy,
+                    &mut cache_prerenders,
+                )
+            } else {
+                let cb = match g.shadow_caster([rw, rh]) {
                     ShadowCaster::Upright { dst, size_px, radius } => {
                         self.shadow_cb(dst, size_px, radius, spread, offset, opacity)
                     }
                     ShadowCaster::Tilted { corners, center_px, radius, mask } => self
                         .quad_shadow_cb(&corners, center_px, radius, mask, spread, offset, opacity),
-                },
-            };
-            self.make_bind(&cb, None, &dummy)
+                };
+                self.make_bind(&cb, None, &dummy)
+            }
         });
         // Le cadre (mode 14), dessine entre l'ombre et l'ecran : l'ecran le recouvre et ne
         // laisse voir que la barre de titre et le filet.
@@ -2803,7 +2882,14 @@ impl Compositor {
         // L'appareil modele (mode 17), lui, passe APRES l'ecran : son socle vient DEVANT le plan
         // du metrage et sa lunette mord dessus. Le shader s'arrete au plan du metrage dans
         // l'ouverture, donc il ne recouvre jamais l'image.
-        let device_frame = g.device_frame_cb([rw, rh]).map(|cb| self.make_bind(&cb, None, &dummy));
+        let device_frame = g.device_frame_cb([rw, rh]).map(|cb| {
+            self.ensure_device_model_bind(
+                &self.device_frame_cache,
+                &cb,
+                &dummy,
+                &mut cache_prerenders,
+            )
+        });
         // Flou de mouvement de l'ecran CADRE (`FrameGeometry::screen_trail`) : l'ombre, le cadre,
         // le metrage et l'appareil ci-dessus passent dans un rendu isole (`trail_view`), que le
         // mode 18 recompose sur le fond, droit ou incline ; binding 4 = ce rendu, les plans = le
@@ -2841,7 +2927,7 @@ impl Compositor {
                 match self.image_bg_draw(&path, full, [0.0, 0.0], 0.0, rw / rh, motion, t, &dummy) {
                     Ok(d) => Some(d),
                     Err(e) => {
-                        eprintln!("[fond image] \"{path}\" : {e:#}");
+                        eprintln!("[background image] \"{path}\": {e:#}");
                         None
                     }
                 }
@@ -3215,7 +3301,7 @@ impl Compositor {
                         let glyphs = match raster.rasterize(&self.gpu, &spec) {
                             Ok(gl) => gl,
                             Err(e) => {
-                                eprintln!("[annotation texte] {}: {e:#}", a.id);
+                                eprintln!("[text annotation] {}: {e:#}", a.id);
                                 continue;
                             }
                         };
@@ -3251,7 +3337,9 @@ impl Compositor {
                         if reveal <= 0.0 {
                             continue;
                         }
-                        let anim_dst = [ax, ay, aw * reveal, ah];
+                        let is_rtl = crate::text_anim::is_rtl_text(&text.content);
+                        let (anim_dst, anim_src) =
+                            crate::text_anim::reveal_quad(ax, ay, aw, ah, reveal, is_rtl);
 
                         // PLAQUE DE FOND, dessinee AVANT les glyphes.
                         //
@@ -3278,15 +3366,17 @@ impl Compositor {
                             // `anim.scale` a pu agrandir).
                             let (box_w, box_h) =
                                 (spec.box_px[0].max(1) as f32, spec.box_px[1].max(1) as f32);
-                            let px = ax + (glyphs.plate[0] / box_w) * aw;
+                            let plate_x0 = ax + (glyphs.plate[0] / box_w) * aw;
+                            let plate_x1 = plate_x0 + (glyphs.plate[2] / box_w) * aw;
                             let py = ay + (glyphs.plate[1] / box_h) * ah;
                             let ph = (glyphs.plate[3] / box_h) * ah;
                             // Machine a ecrire : la plaque se decouvre avec le
-                            // texte, comme sur les backends qui la bakent dans la
-                            // texture — sinon l'aplat entier precede les glyphes.
-                            let pw = (((glyphs.plate[2] / box_w) * aw) + px)
-                                .min(ax + aw * reveal)
-                                - px;
+                            // texte (de gauche a droite en LTR, de droite a gauche
+                            // en RTL via `anim_dst`), comme sur les backends qui la
+                            // bakent dans la texture — sinon l'aplat entier precede
+                            // les glyphes.
+                            let px = plate_x0.max(anim_dst[0]);
+                            let pw = plate_x1.min(anim_dst[0] + anim_dst[2]) - px;
                             if pw > 0.0 && ph > 0.0 {
                                 let (pw_px, ph_px) = (pw * rw, ph * rh);
                                 let plate = LayerCB {
@@ -3318,7 +3408,7 @@ impl Compositor {
 
                         let cb = LayerCB {
                             dst: anim_dst,
-                            src: [0.0, 0.0, reveal, 1.0],
+                            src: anim_src,
                             quad_px: [anim_dst[2] * rw, anim_dst[3] * rh],
                             mode: 11.0,
                             color: [color[0], color[1], color[2], color[3] * anim.opacity],
@@ -3427,7 +3517,7 @@ impl Compositor {
             let (tex, iw, ih) = match self.cached_image(&sprite.path) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("[curseur] sprite \"{}\" : {e:#}", sprite.path);
+                    eprintln!("[cursor] sprite \"{}\": {e:#}", sprite.path);
                     return None;
                 }
             };
@@ -3450,25 +3540,123 @@ impl Compositor {
                     Ok((sdf, shape)) => {
                         let shape = crate::frame_geometry::model_shape(sprite, shape);
                         let sdf_view = sdf.create_view(&wgpu::TextureViewDescriptor::default());
-                        for placement in placements {
-                            let Some(cb) = cursor_model_cb(
-                                placement,
-                                plan.size_px,
-                                pose,
-                                shape,
-                                plan.alpha,
-                                plan.clip,
-                            ) else {
-                                continue;
-                            };
-                            binds.push(self.make_bind_b4(
-                                &cb,
-                                Some((&self.ann_copy_view, &dummy, &dummy)),
-                                &dummy,
-                                Some(&sdf_view),
-                                Some(&view),
-                            ));
-                            grow(cb.dst);
+                        let cached = if !plan.glass {
+                            cursor_model_cb(plan.placement, plan.size_px, pose, shape, plan.alpha, plan.clip)
+                                .and_then(|cb0| {
+                                    let spec = crate::frame_geometry::cursor_model_cache_spec(
+                                        &cb0,
+                                        &sprite.path,
+                                        [rw, rh],
+                                    )?;
+                                    let hit = self
+                                        .cursor_model_cache
+                                        .borrow()
+                                        .as_ref()
+                                        .and_then(|c| {
+                                            c.spec
+                                                .match_blit_dst(&spec, [rw, rh])
+                                                .map(|dst| (c.view.clone(), dst, c.spec.clone()))
+                                        });
+                                    if let Some(hit) = hit {
+                                        Some(hit)
+                                    } else {
+                                        let old = self.cursor_model_cache.borrow_mut().take();
+                                        let (cache_tex, cache_view) = match old {
+                                            Some(c) if c.spec.bw == spec.bw && c.spec.bh == spec.bh => {
+                                                (c.tex, c.view)
+                                            }
+                                            _ => self.make_cache_tex(
+                                                spec.bw,
+                                                spec.bh,
+                                                "cursor-model-cache",
+                                            ),
+                                        };
+                                        cache_prerenders.push((
+                                            cache_view.clone(),
+                                            self.make_bind_b4(
+                                                &spec.render_cb,
+                                                Some((&dummy, &dummy, &dummy)),
+                                                &dummy,
+                                                Some(&sdf_view),
+                                                Some(&view),
+                                            ),
+                                        ));
+                                        *self.cursor_model_cache.borrow_mut() = Some(
+                                            CursorModelCache {
+                                                spec: spec.clone(),
+                                                tex: cache_tex,
+                                                view: cache_view.clone(),
+                                            },
+                                        );
+                                        Some((cache_view, cb0.dst, spec))
+                                    }
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some((ref cache_view, blit_dst, ref cached_spec)) = cached {
+                            if placements.len() <= 1 {
+                                binds.push(self.make_bind(
+                                    &LayerCB::cached_premul_blit(blit_dst, plan.clip, plan.alpha),
+                                    Some((cache_view, &dummy, &dummy)),
+                                    &dummy,
+                                ));
+                                grow(blit_dst);
+                            } else {
+                                for placement in placements {
+                                    let Some(tap_cb) = cursor_model_cb(
+                                        placement,
+                                        plan.size_px,
+                                        pose,
+                                        shape,
+                                        plan.alpha,
+                                        plan.clip,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if let Some(tap_dst) = cached_spec.tap_blit_dst(&tap_cb, [rw, rh])
+                                    {
+                                        binds.push(self.make_bind(
+                                            &LayerCB::cached_premul_blit(
+                                                tap_dst, plan.clip, plan.alpha,
+                                            ),
+                                            Some((cache_view, &dummy, &dummy)),
+                                            &dummy,
+                                        ));
+                                        grow(tap_dst);
+                                    } else {
+                                        binds.push(self.make_bind_b4(
+                                            &tap_cb,
+                                            Some((&self.ann_copy_view, &dummy, &dummy)),
+                                            &dummy,
+                                            Some(&sdf_view),
+                                            Some(&view),
+                                        ));
+                                        grow(tap_cb.dst);
+                                    }
+                                }
+                            }
+                        } else {
+                            for placement in placements {
+                                let Some(cb) = cursor_model_cb(
+                                    placement,
+                                    plan.size_px,
+                                    pose,
+                                    shape,
+                                    plan.alpha,
+                                    plan.clip,
+                                ) else {
+                                    continue;
+                                };
+                                binds.push(self.make_bind_b4(
+                                    &cb,
+                                    Some((&self.ann_copy_view, &dummy, &dummy)),
+                                    &dummy,
+                                    Some(&sdf_view),
+                                    Some(&view),
+                                ));
+                                grow(cb.dst);
+                            }
                         }
                         return (!binds.is_empty()).then_some(CursorDraw {
                             _tex: vec![(tex, view), (sdf, sdf_view)],
@@ -3478,7 +3666,7 @@ impl Compositor {
                             glass: plan.glass,
                         });
                     }
-                    Err(e) => eprintln!("[curseur] champ de \"{}\" : {e:#}", sprite.path),
+                    Err(e) => eprintln!("[cursor] distance field of \"{}\": {e:#}", sprite.path),
                 }
             }
 
@@ -3565,6 +3753,24 @@ impl Compositor {
         let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("compose"),
         });
+        for (view, bind) in &cache_prerenders {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("model-cache-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.pipeline);
+            self.draw_layer(&mut rpass, bind, false);
+        }
         // Passe 0 : pyramide de profondeur de champ, niveau 0 vide d'abord (le « over »
         // rend alors la source telle quelle), puis ses mips.
         if let (Some(p), Some(fill)) = (dof_pyramid, &dof_fill) {
@@ -7423,6 +7629,116 @@ mod tests {
         assert_eq!(text_opaque, [0, 255, 0], "le calque des textes, opaque, posé sur l'image");
         let both = corner_under(serde_json::json!([fx(INVERT, "both")])).unwrap();
         assert_eq!(both, [0, 255, 255], "`both` repeint l'image finale");
+    }
+
+    #[test]
+    fn rtl_typewriter_reveals_from_the_right_edge_for_arabic_and_mixed_captions() {
+        let Some(gpu) = gpu() else { return };
+        let (w, h) = (640u32, 180u32);
+        let comp = Compositor::new_sized(&gpu, w, h).expect("compositeur");
+        let screen = FakeFrame::new(&gpu, 64, 64, |_, _| 32);
+        let cfg = fx_cfg();
+        let render = |annotations: serde_json::Value, t: f32| -> Vec<u8> {
+            let json = serde_json::json!({
+                "clips": [],
+                "layout": {"preset":"no-webcam","webcamSize":1,"webcamShape":"rectangle","webcamMirror":false,"webcamPosition":null,"webcamReactiveZoom":false},
+                "effects": {"padding":0.5,"blur":false,"shadow":0,"roundnessFrac":0,"motionBlur":0},
+                "background": {"kind":"color","color":"#000000"},
+                "zoomRegions": [],
+                "annotations": annotations,
+                "cursor": {"show":false,"size":1,"smoothing":0,"motionBlur":0,"clickBounce":0,"clipToBounds":false,"theme":"default"},
+                "cropByClip": [],
+                "output": {"width": w, "height": h, "fps": null},
+            });
+            let scene = Scene::from_json(&json.to_string()).expect("scène");
+            comp.set_live_params(live_params_from_scene(&scene));
+            comp.set_scene(Some(scene));
+            comp.set_timeline_time(Some(t));
+            comp.set_programme_time(Some(t));
+            unsafe { comp.compose_frame(screen.as_ptr(), std::ptr::null(), 0.0, &cfg) }
+                .expect("compose");
+            unsafe { comp.readback_direct() }.expect("readback").2
+        };
+        let caption_json = |content: &str, align: &str| {
+            serde_json::json!([{
+                "id": "tw", "startSec": 0.0, "endSec": 10.0, "kind": "text", "space": "frame",
+                "x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8, "zIndex": 0,
+                "text": {
+                    "content": content, "color": "#ffffff", "backgroundColor": "transparent",
+                    "fontSizeRel": 0.22, "fontFamily": "", "fontWeight": "bold",
+                    "fontStyle": "normal", "textDecoration": "none", "textAlign": align,
+                    "animation": "typewriter",
+                },
+            }])
+        };
+        let ink_x_bounds = |rgba: &[u8], bare: &[u8]| -> Option<(u32, u32)> {
+            let mut bounds: Option<(u32, u32)> = None;
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    if (0..3).any(|c| rgba[i + c].abs_diff(bare[i + c]) > 16) {
+                        bounds = Some(match bounds {
+                            Some((lo, hi)) => (lo.min(x), hi.max(x)),
+                            None => (x, x),
+                        });
+                    }
+                }
+            }
+            bounds
+        };
+
+        let bare = render(serde_json::json!([]), 2.0);
+        let mid = w / 2;
+
+        for caption in ["مرحبا بالعالم", "تسجيل الشاشة!", "مرحبا OpenScreen!"] {
+            let full = render(caption_json(caption, "center"), 2.0);
+            let half = render(caption_json(caption, "center"), 0.35);
+            let (x0_full, x1_full) = ink_x_bounds(&full, &bare).expect("encre à t=2s");
+            let (x0_half, x1_half) = ink_x_bounds(&half, &bare).expect("encre à reveal=0.5");
+            assert!(
+                x0_full + 15 < mid && x1_full > mid + 15,
+                "{caption} : le bloc centré devrait enjamber le milieu ({x0_full}..{x1_full})"
+            );
+            assert!(
+                x0_half >= mid - 1,
+                "{caption} : à reveal=0.5 de l'encre apparaît à gauche du milieu ({x0_half}..{x1_half})"
+            );
+            assert!(
+                x1_half.abs_diff(x1_full) <= 1,
+                "{caption} : bord droit déplacé entre reveal=0.5 ({x1_half}) et reveal=1 ({x1_full})"
+            );
+        }
+
+        for (first_word, full_caption) in [
+            ("مرحبا", "مرحبا OpenScreen!"),
+            ("تسجيل", "تسجيل الشاشة!"),
+        ] {
+            let ar_full = render(caption_json(first_word, "left"), 2.0);
+            let mix_full = render(caption_json(full_caption, "left"), 2.0);
+            let (ar_x0, ar_x1) = ink_x_bounds(&ar_full, &bare).expect(first_word);
+            let (_, mix_x1) = ink_x_bounds(&mix_full, &bare).expect(full_caption);
+            let ar_w = ar_x1 - ar_x0;
+            assert!(
+                mix_x1 > ar_x1 + 25,
+                "{full_caption} : « {first_word} » devrait être poussé à droite ({ar_x1} -> {mix_x1})"
+            );
+            let (box_x1, box_w) = (0.9 * w as f32, 0.8 * w as f32);
+            let cut_x = (mix_x1 - ar_w / 2) as f32;
+            let r = ((box_x1 - cut_x) / box_w).clamp(0.05, 0.95);
+            let mix_early = render(caption_json(full_caption, "left"), r * 0.7);
+            let (early_x0, early_x1) =
+                ink_x_bounds(&mix_early, &bare).expect("début du balayage RTL");
+            assert!(
+                early_x1.abs_diff(mix_x1) <= 1 && early_x0 + 8 >= mix_x1 - ar_w,
+                "{full_caption} : « {first_word} » devrait se dévoiler à droite avant la fin : ({early_x0}..{early_x1}) vs fin {mix_x1}"
+            );
+        }
+
+        let ltr_full = render(caption_json("Hello OpenScreen!", "center"), 2.0);
+        let ltr_half = render(caption_json("Hello OpenScreen!", "center"), 0.35);
+        let (lx0_full, _) = ink_x_bounds(&ltr_full, &bare).expect("LTR plein");
+        let (lx0_half, lx1_half) = ink_x_bounds(&ltr_half, &bare).expect("LTR reveal=0.5");
+        assert!(lx1_half <= mid + 1 && lx0_half.abs_diff(lx0_full) <= 1);
     }
 
     /// Calibre les paliers de coût : le surcoût par frame d'un effet qui lit `frame()` N fois,
